@@ -4,6 +4,11 @@
 
 Restate MCP Gateway is an open-source proxy middleware that sits between AI clients (Claude Desktop, Cursor, AI agents) and external MCP tools. It wraps tool calls in [Restate's](https://restate.dev) durable execution engine to provide automatic retries, execution journaling, concurrency shaping, and human-in-the-loop (HITL) safety policy gates.
 
+> Building this in the open — if it saves you time, a star helps others find it.
+> Found a bug, or have an idea? [Open an issue](https://github.com/ziuus/restate-mcp-gateway/issues).
+> Questions and ideas? Say hello in [Discussions](https://github.com/ziuus/restate-mcp-gateway/discussions).
+> New MCP server adapters and policy-gate ideas welcome.
+
 ---
 
 ## 🏗️ Architecture

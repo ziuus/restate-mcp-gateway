@@ -103,7 +103,8 @@ gateway config with this explicitly registered target:
   "targetServers": [
     {"id": "sample", "command": "node", "args": ["dist/sample-mcp-server.js"]}
   ],
-  "policy": {"rules": [{"toolPattern": "delete_.*", "requiresApproval": true}]},
+  "policy": {"rules": [{"toolPattern": "delete_.*", "requiresApproval": true},
+                       {"toolPattern": "read_file", "requiresApproval": false}]},
   "server": {"authMode": "local-dev", "host": "127.0.0.1", "port": 3000},
   "restate": {"serviceHost": "127.0.0.1", "ingressUrl": "http://127.0.0.1:8080"}
 }
@@ -193,8 +194,15 @@ configuration. A changed policy applies to new invocations; do not depend on
 it to revoke already-running ones. To deploy a changed durable handler or
 policy, drain or version existing in-flight invocations first.
 For real deployment, configure separate API/admin keys, keep Restate ingress
-private, and explicitly review every tool's policy. Unmatched-tool policy
-behavior is unchanged. The static gateway key represents **one shared trust
+private, and explicitly review every tool's policy. New invocations of registered tools
+that do not match an explicit policy rule require human approval by default.
+**Migration:** previously unmatched tools could auto-execute. Add reviewed,
+narrow `requiresApproval: false` rules only for tools safe to run without
+approval; never use a broad allow merely because a tool name sounds read-only.
+Rules are first-match and case-insensitive, and the pattern must match the
+entire name. Invalid regular expressions fail startup rather than becoming
+substring matches. Existing in-flight invocations retain their journaled
+policy; drain or version them before rollout. The static gateway key represents **one shared trust
 domain**, not individual identities or tenants: holders may read any session
 audit or choose a session ID. Do not share one deployment/key across mutually
 untrusted users; per-tenant authorization and session ownership are not

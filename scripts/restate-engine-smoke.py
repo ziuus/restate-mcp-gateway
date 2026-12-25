@@ -87,7 +87,9 @@ def smoke(engine,repo,dirpath):
     settings={"server":{"authMode":"api-key","host":"127.0.0.1","port":gateway},
               "restate":{"serviceHost":"127.0.0.1","servicePort":service,
                          "ingressUrl":f"http://127.0.0.1:{ingress}"},
-              "policy":{"rules":[{"toolPattern":"write_ledger","requiresApproval":True}]},
+              "policy":{"rules":[{"toolPattern":"write_ledger","requiresApproval":True},
+                                 {"toolPattern":"read_ledger","requiresApproval":False},
+                                 {"toolPattern":"target_error","requiresApproval":False}]},
               "targetServers":[{"id":"fixture","command":node,
                  "args":[str(repo/"tests/fixtures/local-engine-ledger.mjs"),str(ledger_path)],
                  "autoRestart":False}]}

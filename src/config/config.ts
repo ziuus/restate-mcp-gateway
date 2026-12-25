@@ -11,8 +11,15 @@ export const TargetServerConfigSchema = z.object({
   autoRestart: z.boolean().default(true),
 });
 
+export function compileToolPattern(pattern: string): RegExp {
+  // Group alternations: ^a|b$ is not a full-name match.
+  return new RegExp(`^(?:${pattern})$`, "i");
+}
+
 export const PolicyRuleSchema = z.object({
-  toolPattern: z.string(),
+  toolPattern: z.string().min(1).refine(pattern => {
+    try { compileToolPattern(pattern); return true; } catch { return false; }
+  }, "Invalid tool policy regular expression"),
   requiresApproval: z.boolean().default(true),
   maxRetries: z.number().default(3),
   timeoutMs: z.number().default(30000),

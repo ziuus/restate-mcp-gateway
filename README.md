@@ -56,7 +56,24 @@ Restate MCP Gateway is an open-source proxy middleware that sits between AI clie
 npm install
 ```
 
-### 2. Start Restate Server & Service Endpoint
+### 2. Configure authorization, then start Restate and the gateway
+
+**Migration:** default authorization is now `server.authMode: "api-key"`.
+Before startup, provision two distinct secrets using your deployment's secret
+manager/environment: `GATEWAY_API_KEY` for normal calls and audits, and
+`ADMIN_API_KEY` for approval resolution. The ordinary gateway key no longer
+authorizes admin routes; missing, blank or equal keys fail startup. Do not
+place real keys in Git or command-line arguments. If a config path was
+explicitly provided, missing or malformed JSON now fails startup instead of
+silently replacing approval/authorization policy.
+
+The default gateway bind and the internal SDK service bind are loopback
+(`server.host: "127.0.0.1"`, `restate.serviceHost: "127.0.0.1"`). For a
+separate trusted Restate node, set the service host to a private network
+interface and enforce network isolation for Restate ingress, admin and SDK
+endpoints. The gateway keys do **not** authenticate direct Restate ingress
+or the SDK protocol. Use a trusted TLS termination/proxy for external gateway
+clients; do not expose the internal endpoints to the public Internet.
 
 ```bash
 # Terminal 1: Start local Restate Engine
@@ -87,12 +104,17 @@ gateway config with this explicitly registered target:
     {"id": "sample", "command": "node", "args": ["dist/sample-mcp-server.js"]}
   ],
   "policy": {"rules": [{"toolPattern": "delete_.*", "requiresApproval": true}]},
-  "server": {"host": "127.0.0.1", "port": 3000}
+  "server": {"authMode": "local-dev", "host": "127.0.0.1", "port": 3000},
+  "restate": {"serviceHost": "127.0.0.1", "ingressUrl": "http://127.0.0.1:8080"}
 }
 ```
 
 Use `GATEWAY_CONFIG_PATH` to select this separate config before starting the
-gateway. The sample server's outputs are explicitly simulations; it does not
+gateway. `local-dev` is explicitly unauthenticated, permitted only with
+loopback gateway/service binds and loopback Restate ingress. It must not be
+placed behind a public proxy or on a shared untrusted host. Remove the key
+environment variables for this deliberately local fixture. The sample server's
+outputs are explicitly simulations; it does not
 read, write, delete files or execute shell commands. The normal service has
 no implicit demo fallback if a target is unavailable.
 
@@ -171,8 +193,18 @@ configuration. A changed policy applies to new invocations; do not depend on
 it to revoke already-running ones. To deploy a changed durable handler or
 policy, drain or version existing in-flight invocations first.
 For real deployment, configure separate API/admin keys, keep Restate ingress
-private, and explicitly review every tool's policy; development auth defaults
-and unmatched-tool policy behavior are unchanged.
+private, and explicitly review every tool's policy. Unmatched-tool policy
+behavior is unchanged. The static gateway key represents **one shared trust
+domain**, not individual identities or tenants: holders may read any session
+audit or choose a session ID. Do not share one deployment/key across mutually
+untrusted users; per-tenant authorization and session ownership are not
+implemented. Admins may resolve any pending approval by ID. Child MCP servers
+are trusted processes on the same OS account, not an isolation sandbox.
+Gateway control-plane environment variables (`GATEWAY_API_KEY`,
+`ADMIN_API_KEY`, `GATEWAY_CONFIG_PATH`) are withheld from target child
+environments and cannot be reintroduced via target configuration. Other
+environment variables and file access still require deployment isolation;
+do not run untrusted targets alongside secrets.
 
 Run the build and local regression suite with `npm ci`, `npm run build` and
 `npm test`. The fail-closed HTTP tests use an in-memory ledger and mocked
@@ -192,12 +224,13 @@ python3 scripts/restate-engine-smoke.py --restate-server /path/to/restate-server
 The harness uses temporary state, ephemeral loopback ports, no inherited
 credentials/proxy config, disabled engine telemetry, and an actual stdio MCP
 server that appends only harmless marker strings to a disposable ledger. It
-starts the compiled gateway entrypoint, verifies unknown/error tools, rejection
-and approval, stops and restarts the gateway and engine with a pending
+starts the compiled gateway entrypoint, verifies startup refuses a missing
+admin key before spawning targets, unauthenticated calls/audits and a normal
+client's self-approval attempt are denied, unknown/error tools fail, legitimate
+rejection and independent administrator approval work, stops and restarts the gateway and engine with a pending
 invocation (and a deliberately weaker **fixture-only** policy), verifies
 one observed append after approval, then restarts again to confirm audit and
-ledger preservation. The test constrains the legacy SDK's listening socket
-to loopback with a preload, not a production server configuration change.
+ledger preservation. The SDK service uses the configured loopback host without any test preload.
 All fixture state/processes are removed or stopped; failure diagnostics are
 only bounded dummy logs. No real external action, service or credential is
 used. This tests orderly restart recovery, **not** arbitrary crash timing,
@@ -211,6 +244,13 @@ side effects.
 | `/mcp/v1/call` | `POST` | Execute an MCP tool through Restate durable proxy |
 | `/mcp/v1/approve` | `POST` | Resolve a pending Human-in-the-Loop approval |
 | `/mcp/v1/audit/:sessionId` | `GET` | Retrieve session execution audit log |
+
+In API-key mode, send normal credentials as `Authorization: Bearer <gateway-key>`
+or `x-api-key` on tools/call/audit. Approvals require the distinct administrative
+credential in `Authorization: Bearer <admin-key>` or `x-admin-key`; the old
+ordinary-key fallback is removed. Send only one credential header per request.
+`/health` remains an unauthenticated operational probe and exposes basic
+deployment counts/ingress URL, so restrict it as appropriate.
 
 ---
 

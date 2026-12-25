@@ -73,12 +73,15 @@ export class TargetMCPProcessManager {
   public async registerTargetServer(serverConfig: TargetServerConfig): Promise<void> {
     console.log(`[ProcessManager] Registering target MCP server: '${serverConfig.id}' (${serverConfig.command} ${serverConfig.args.join(" ")})`);
 
+    // Gateway control-plane credentials are not target-tool credentials.
+    const reserved = new Set(["GATEWAY_API_KEY", "ADMIN_API_KEY", "GATEWAY_CONFIG_PATH"]);
     const cleanEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined) cleanEnv[k] = v;
+      if (v !== undefined && !reserved.has(k)) cleanEnv[k] = v;
     }
     if (serverConfig.env) {
       for (const [k, v] of Object.entries(serverConfig.env)) {
+        if (reserved.has(k)) throw new Error("Target environment contains a reserved gateway control variable");
         if (v !== undefined) cleanEnv[k] = v;
       }
     }

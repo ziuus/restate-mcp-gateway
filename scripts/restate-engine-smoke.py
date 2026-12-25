@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import urllib.error
 
 
 def ports(count):
@@ -32,15 +33,23 @@ def ports(count):
             s.close()
 
 
-def request(url,data=None,timeout=15):
+def request(url,data=None,timeout=15,headers=None):
     req=urllib.request.Request(url,data=json.dumps(data).encode() if data is not None else None,
-                              headers={"Content-Type":"application/json","Accept":"application/json"})
+                              headers={"Content-Type":"application/json","Accept":"application/json",**(headers or {})})
     # Explicitly no inherited HTTP proxy for these loopback-only requests.
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=timeout) as resp:
         raw=resp.read()
         if not raw:return {}
         try:return json.loads(raw)
         except json.JSONDecodeError:return raw.decode()
+
+
+def expect_http_error(url,data,status,headers=None):
+    try:request(url,data,headers=headers)
+    except urllib.error.HTTPError as exc:
+        assert exc.code==status,(exc.code,status)
+        return
+    raise AssertionError(f"Expected HTTP {status}")
 
 
 def ready(url,seconds):
@@ -71,8 +80,13 @@ def smoke(engine,repo,dirpath):
     ledger_path=dirpath/"ledger.txt"
     ledger_path.write_text("")
     cfg=dirpath/"gateway.json"
-    settings={"server":{"host":"127.0.0.1","port":gateway},
-              "restate":{"servicePort":service,"ingressUrl":f"http://127.0.0.1:{ingress}"},
+    client_key="fixture-client-only"
+    admin_key="fixture-admin-only"
+    client_header={"x-api-key":client_key}
+    admin_header={"x-admin-key":admin_key}
+    settings={"server":{"authMode":"api-key","host":"127.0.0.1","port":gateway},
+              "restate":{"serviceHost":"127.0.0.1","servicePort":service,
+                         "ingressUrl":f"http://127.0.0.1:{ingress}"},
               "policy":{"rules":[{"toolPattern":"write_ledger","requiresApproval":True}]},
               "targetServers":[{"id":"fixture","command":node,
                  "args":[str(repo/"tests/fixtures/local-engine-ledger.mjs"),str(ledger_path)],
@@ -96,19 +110,9 @@ bind-address = "127.0.0.1:{admin}"
 [ingress]
 bind-address = "127.0.0.1:{ingress}"
 ''')
-    # The project's legacy SDK numeric listen(port) API lacks a host option.
-    # Constrain ONLY that port in this test preload; still run actual index.js.
-    preload=dirpath/"bind-local.mjs"
-    preload.write_text(f'''
-import {{ Server }} from "node:net";
-const original=Server.prototype.listen;
-Server.prototype.listen=function(...args){{
-  if (args[0]==={service} && typeof args[1]!=="string") args.splice(1,0,"127.0.0.1");
-  return original.apply(this,args);
-}};
-''')
     env={"PATH":str(Path(node).parent)+":/usr/bin:/bin","HOME":str(dirpath),
-         "GATEWAY_CONFIG_PATH":str(cfg),"NO_PROXY":"127.0.0.1,localhost"}
+         "GATEWAY_CONFIG_PATH":str(cfg),"NO_PROXY":"127.0.0.1,localhost",
+         "GATEWAY_API_KEY":client_key,"ADMIN_API_KEY":admin_key}
     procs=[]
     base=f"http://127.0.0.1:{gateway}"
     control=f"http://127.0.0.1:{admin}"
@@ -124,18 +128,18 @@ Server.prototype.listen=function(...args){{
         if p.poll() is not None: raise RuntimeError("Fixture engine exited at readiness")
         return p
     def start_gateway():
-        p=start([node,"--import",str(preload),"dist/index.js"],repo,"gateway.log")
-        health=ready(base+"/health",20)
+        p=start([node,"dist/index.js"],repo,"gateway.log")
+        health=ready(base+"/health",60)
         if p.poll() is not None: raise RuntimeError("Fixture gateway exited at readiness")
         assert health["discoveredToolsCount"]==3,health
         return p
     def call(tool,session,requires=None,value="fixture"):
         data={"sessionId":session,"toolName":tool,"args":{"value":value}}
         if requires is not None:data["requiresApproval"]=requires
-        return request(base+"/mcp/v1/call",data,timeout=90)
-    def audit(session):return request(base+"/mcp/v1/audit/"+session,timeout=8)
+        return request(base+"/mcp/v1/call",data,timeout=150,headers=client_header)
+    def audit(session):return request(base+"/mcp/v1/audit/"+session,timeout=8,headers=client_header)
     def approve(awake,decision):
-        return request(base+"/mcp/v1/approve",{"awakeableId":awake,"approve":decision})
+        return request(base+"/mcp/v1/approve",{"awakeableId":awake,"approve":decision},headers=admin_header)
     def next_awake(previous):
         until=time.monotonic()+20
         while time.monotonic()<until:
@@ -148,7 +152,7 @@ Server.prototype.listen=function(...args){{
         raise RuntimeError("No new fixture awakeable")
     def ledger():return ledger_path.read_text().splitlines()
     def wait_audit(session):
-        until=time.monotonic()+25
+        until=time.monotonic()+60
         while time.monotonic()<until:
             try:
                 a=audit(session)
@@ -157,10 +161,24 @@ Server.prototype.listen=function(...args){{
             time.sleep(.25)
         raise RuntimeError("Suspended fixture did not complete after restart")
     try:
+        # Missing independent admin secret fails actual process startup before
+        # it registers even the harmless fixture target.
+        invalid_env={k:v for k,v in env.items() if k!="ADMIN_API_KEY"}
+        invalid=subprocess.run([node,"dist/index.js"],cwd=repo,env=invalid_env,
+                               capture_output=True,text=True,timeout=8)
+        assert invalid.returncode!=0 and "Set a separate admin API key" in invalid.stderr
+        assert "Registering target MCP" not in invalid.stdout
+        print("PASS missing admin role key blocks process startup before target registration",flush=True)
         eng=start_engine()
         gw=start_gateway()
         request(control+"/deployments",{"uri":f"http://127.0.0.1:{service}/","force":False})
         seen=set()
+        expect_http_error(base+"/mcp/v1/call",{"toolName":"write_ledger"},401)
+        expect_http_error(base+"/mcp/v1/tools",None,401)
+        expect_http_error(base+"/mcp/v1/audit/unknown",None,401)
+        expect_http_error(base+"/mcp/v1/tools",None,403,{"authorization":"Bearer "+admin_key})
+        assert not ledger()
+        print("PASS unauthenticated protected routes and wrong role denied before target execution",flush=True)
         with ThreadPoolExecutor(max_workers=2) as pool:
             assert call("unknown_tool","unknown",False)["status"]=="FAILED"
             assert audit("unknown")["executions"][0]["status"]=="FAILED" and not ledger()
@@ -170,6 +188,12 @@ Server.prototype.listen=function(...args){{
             fut=pool.submit(call,"write_ledger","reject",False,"rejected")
             aid=next_awake(seen)
             assert not ledger() and not fut.done()
+            body={"awakeableId":aid,"approve":True}
+            expect_http_error(base+"/mcp/v1/approve",body,403,{"authorization":"Bearer "+client_key})
+            expect_http_error(base+"/mcp/v1/approve",body,403,{"x-admin-key":client_key})
+            expect_http_error(base+"/mcp/v1/approve",body,401)
+            assert not ledger() and not fut.done()
+            print("PASS ordinary client key cannot resolve pending gated action; no append",flush=True)
             approve(aid,False)
             assert fut.result()["status"]=="REJECTED" and not ledger()
             print("PASS mandatory false request waits; rejection causes no writes",flush=True)

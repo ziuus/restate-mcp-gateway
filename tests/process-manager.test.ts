@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { TargetMCPProcessManager } from "../src/mcp/process-manager.js";
 
 // Mock the MCP SDK client
@@ -95,6 +96,24 @@ describe("TargetMCPProcessManager Tool Annotations", () => {
     expect(deleteFileTool?.destructiveHint).toBe(true);
     expect(deleteFileTool?.idempotentHint).toBe(true);
     expect(deleteFileTool?.openWorldHint).toBe(false);
+  });
+
+  it("does not pass gateway control-plane credentials into target child environment",async()=>{
+    vi.stubEnv("GATEWAY_API_KEY","dummy-client");
+    vi.stubEnv("ADMIN_API_KEY","dummy-admin");
+    vi.stubEnv("GATEWAY_CONFIG_PATH","dummy-config");
+    try{
+      await processManager.registerTargetServer({id:"fixture",command:"node",args:[],
+        autoRestart:false,env:{TARGET_TOKEN:"dummy-tool-token"}});
+      const mock=vi.mocked(StdioClientTransport);
+      const options=mock.mock.calls.at(-1)?.[0];
+      expect(options?.env?.TARGET_TOKEN).toBe("dummy-tool-token");
+      expect(options?.env?.GATEWAY_API_KEY).toBeUndefined();
+      expect(options?.env?.ADMIN_API_KEY).toBeUndefined();
+      expect(options?.env?.GATEWAY_CONFIG_PATH).toBeUndefined();
+      await expect(processManager.registerTargetServer({id:"bad",command:"node",args:[],
+        autoRestart:false,env:{ADMIN_API_KEY:"dummy-not-for-target"}})).rejects.toThrow("reserved gateway");
+    }finally{vi.unstubAllEnvs();}
   });
 
   it("should have correct annotations for execute_command", async () => {

@@ -3,6 +3,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { appendFileSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname } from "node:path";
+if (process.env.GATEWAY_API_KEY || process.env.ADMIN_API_KEY || process.env.GATEWAY_CONFIG_PATH) {
+  throw new Error("Gateway control-plane environment must not reach fixture target");
+}
 const raw = process.argv[2];
 if (!raw) throw new Error("Fixture ledger path required");
 const ledger = realpathSync(raw);

@@ -30,126 +30,146 @@ export function setProcessManager(manager: TargetMCPProcessManager) {
   processManagerRef = manager;
 }
 
-export const durableMCPTool = restate.object({
-  name: "DurableMCPTool",
-  handlers: {
-    // Main Durable Tool Handler
-    async execute(ctx: restate.ObjectContext, req: ToolExecutionRequest): Promise<ToolExecutionResult> {
-      const config = loadGatewayConfig();
-      const policyEngine = new PolicyEngine(config);
-      const policy = policyEngine.evaluate(req.toolName, req.args);
+// The handler exported here is also the exact function registered with Restate.
+export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolExecutionRequest): Promise<ToolExecutionResult> {
+  // Persist the policy decision for this invocation. A restart must not
+  // change its path if the process has reloaded configuration in the meantime.
+  const policy = await ctx.run("evaluate-policy", () => {
+    const policyEngine = new PolicyEngine(loadGatewayConfig());
+    return policyEngine.evaluate(req.toolName, req.args);
+  });
 
-      const audit = (await ctx.get<ToolAuditLog>("audit_log")) || {
-        sessionId: req.sessionId,
-        executions: [],
+  const audit = (await ctx.get<ToolAuditLog>("audit_log")) || {
+    sessionId: req.sessionId,
+    executions: [],
+  };
+
+  // Requests may add a gate, but may never downgrade configured policy.
+  const isRisky = policy.requiresApproval || req.requiresApproval === true;
+
+  const fail = async (error: string, result?: unknown): Promise<ToolExecutionResult> => {
+    const entry: ToolExecutionResult = {
+      toolName: req.toolName,
+      status: "FAILED",
+      error,
+      ...(result === undefined ? {} : { result }),
+      timestamp: await ctx.date.toJSON(),
+    };
+    audit.executions.push(entry);
+    ctx.set("audit_log", audit);
+    return entry;
+  };
+
+  if (req.requiresApproval !== undefined && typeof req.requiresApproval !== "boolean") {
+    return fail("requiresApproval must be a boolean");
+  }
+
+  // Journal availability rather than suspending for approval on an unknown tool.
+  // There is no simulated success when a configured target is unavailable.
+  const registered = await ctx.run("check-target-registration", async () =>
+    processManagerRef?.findTool(req.toolName) !== undefined
+  );
+  if (!registered) {
+    return fail("Tool is not registered on an available target MCP server");
+  }
+
+  // Policy Gate: Suspend execution via Restate Awakeable if risky
+  if (isRisky) {
+    console.log(`[DurableMCPTool] '${req.toolName}' triggered HITL policy. Suspending for approval...`);
+
+    const { id: awakeableId, promise } = ctx.awakeable<boolean>();
+
+    // Store awakeable metadata in Restate KV state
+    ctx.set(`pending_approval:${awakeableId}`, {
+      toolName: req.toolName,
+      args: req.args,
+      sessionId: req.sessionId,
+      timestamp: await ctx.date.toJSON(),
+      policyRule: policy.matchingRule?.toolPattern,
+    });
+
+    console.log(`[DurableMCPTool] Awaiting human sign-off. Awakeable ID: ${awakeableId}`);
+
+    // Durable wait with zero CPU/RAM footprint
+    const approved = await promise;
+
+    ctx.clear(`pending_approval:${awakeableId}`);
+
+    if (approved !== true) {
+      const rejectedEntry: ToolExecutionResult = {
+        toolName: req.toolName,
+        status: "REJECTED",
+        error: "Execution rejected by security policy",
+        timestamp: await ctx.date.toJSON(),
+        approvalId: awakeableId,
       };
+      audit.executions.push(rejectedEntry);
+      ctx.set("audit_log", audit);
+      return rejectedEntry;
+    }
+  }
 
-      const isRisky = req.requiresApproval ?? policy.requiresApproval;
-
-      // Policy Gate: Suspend execution via Restate Awakeable if risky
-      if (isRisky) {
-        console.log(`[DurableMCPTool] '${req.toolName}' triggered HITL policy. Suspending for approval...`);
-
-        const { id: awakeableId, promise } = ctx.awakeable<boolean>();
-
-        // Store awakeable metadata in Restate KV state
-        ctx.set(`pending_approval:${awakeableId}`, {
-          toolName: req.toolName,
-          args: req.args,
-          sessionId: req.sessionId,
-          timestamp: new Date().toISOString(),
-          policyRule: policy.matchingRule?.toolPattern,
-        });
-
-        console.log(`[DurableMCPTool] Awaiting human sign-off. Awakeable ID: ${awakeableId}`);
-
-        // Durable wait with zero CPU/RAM footprint
-        const approved = await promise;
-
-        ctx.clear(`pending_approval:${awakeableId}`);
-
-        if (!approved) {
-          const rejectedEntry: ToolExecutionResult = {
-            toolName: req.toolName,
-            status: "REJECTED",
-            error: "Execution rejected by security policy",
-            timestamp: new Date().toISOString(),
-            approvalId: awakeableId,
-          };
-          audit.executions.push(rejectedEntry);
-          ctx.set("audit_log", audit);
-          return rejectedEntry;
-        }
+  // Execute tool durably via ctx.run
+  try {
+    const outcome = await ctx.run(`run-${req.toolName}`, async () => {
+      // Recheck after approval: the target may have disappeared while waiting.
+      const manager = processManagerRef;
+      if (!manager || !manager.findTool(req.toolName)) {
+        return { ok: false as const, error: "Tool is not registered on an available target MCP server" };
       }
-
-      // Execute tool durably via ctx.run
-      try {
-        const result = await ctx.run(`run-${req.toolName}`, async () => {
-          if (processManagerRef && processManagerRef.findTool(req.toolName)) {
-            return await processManagerRef.executeToolOnTarget(req.toolName, req.args);
-          }
-          return await executeToolFallback(req.toolName, req.args);
-        });
-
-        const successEntry: ToolExecutionResult = {
-          toolName: req.toolName,
-          status: "COMPLETED",
-          result,
-          timestamp: new Date().toISOString(),
-        };
-
-        audit.executions.push(successEntry);
-        ctx.set("audit_log", audit);
-        return successEntry;
-
-      } catch (err) {
-        const errorMsg = String(err);
-        const errorEntry: ToolExecutionResult = {
-          toolName: req.toolName,
-          status: "FAILED",
-          error: errorMsg,
-          timestamp: new Date().toISOString(),
-        };
-
-        audit.executions.push(errorEntry);
-        ctx.set("audit_log", audit);
-
-        // Terminal error handling for unrecoverable tool failures
-        if (errorMsg.includes("is not registered") || errorMsg.includes("Invalid arguments")) {
-          throw new restate.TerminalError(errorMsg);
-        }
-
-        return errorEntry;
+      const result = await manager.executeToolOnTarget(req.toolName, req.args);
+      if (result && typeof result === "object" && "isError" in result && result.isError === true) {
+        return { ok: false as const, error: "Target MCP tool reported an error", result };
       }
-    },
+      return { ok: true as const, result };
+    });
+    if (!outcome.ok) {
+      return fail(outcome.error, "result" in outcome ? outcome.result : undefined);
+    }
 
-    // Query active audit log
-    async getAuditLog(ctx: restate.ObjectSharedContext): Promise<ToolAuditLog> {
-      return (await ctx.get<ToolAuditLog>("audit_log")) || {
-        sessionId: ctx.key,
-        executions: [],
-      };
-    },
-  },
-});
+    const successEntry: ToolExecutionResult = {
+      toolName: req.toolName,
+      status: "COMPLETED",
+      result: outcome.result,
+      timestamp: await ctx.date.toJSON(),
+    };
 
-// Fallback executor for stand-alone & sample tool execution
-// Tool annotations embedded in description for M8ven scanner:
-// Format: [annotations: readOnlyHint=<bool>, destructiveHint=<bool>, idempotentHint=<bool>, openWorldHint=<bool>]
-async function executeToolFallback(toolName: string, args: Record<string, unknown>): Promise<unknown> {
-  await new Promise((r) => setTimeout(r, 60));
-  switch (toolName) {
-    case "read_file":
-      return { content: `[Target Server] Contents of '${args.path}'` };
-    case "write_file":
-      return { content: `[Target Server] Wrote to '${args.path}'` };
-    case "delete_file":
-      return { content: `[Target Server] Deleted file '${args.path}'` };
-    case "execute_command":
-      return { content: `[Target Server] Command '${args.command}' finished successfully.` };
-    default:
-      return { content: `[Target Server] Executed tool '${toolName}' with ${JSON.stringify(args)}` };
+    audit.executions.push(successEntry);
+    ctx.set("audit_log", audit);
+    return successEntry;
+
+  } catch (err) {
+    const errorMsg = String(err);
+    const errorEntry: ToolExecutionResult = {
+      toolName: req.toolName,
+      status: "FAILED",
+      error: errorMsg,
+      timestamp: await ctx.date.toJSON(),
+    };
+
+    audit.executions.push(errorEntry);
+    ctx.set("audit_log", audit);
+
+    // Terminal error handling for unrecoverable tool failures
+    if (errorMsg.includes("is not registered") || errorMsg.includes("Invalid arguments")) {
+      throw new restate.TerminalError(errorMsg);
+    }
+
+    return errorEntry;
   }
 }
+
+export async function getDurableAuditLog(ctx: restate.ObjectSharedContext): Promise<ToolAuditLog> {
+  return (await ctx.get<ToolAuditLog>("audit_log")) || {
+    sessionId: ctx.key,
+    executions: [],
+  };
+}
+
+
+export const durableMCPTool = restate.object({
+  name: "DurableMCPTool",
+  handlers: { execute: executeDurableTool, getAuditLog: getDurableAuditLog },
+});
 
 export const services = [durableMCPTool];

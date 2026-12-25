@@ -38,7 +38,7 @@ Restate MCP Gateway is an open-source proxy middleware that sits between AI clie
 
 ## ✨ Features
 
-- 🔄 **Durable Execution & Retries:** Every tool execution is wrapped in `ctx.run()`. If a tool crashes or times out midway, Restate retries automatically without re-executing completed steps.
+- 🔄 **Durable Execution & Retries:** Tool execution is wrapped in `ctx.run()` so completed, journaled steps can be replayed. An external side effect that occurs before its result is journaled may still be repeated on retry; use target-supported idempotency for state-changing tools.
 - 🛑 **Human-in-the-Loop Policy Gate:** Flag risky tools (`delete_file`, `drop_table`, `send_email`). Restate suspends execution via durable `awakeable` (zero CPU/memory footprint) until an admin approves or rejects the call.
 - 📜 **Durable Audit Logging:** Full execution history per session stored in Restate Virtual Object state.
 - 🚦 **Concurrency & Rate Limiting:** Enforce virtual queues per tool/scope to prevent hitting rate limits on external APIs.
@@ -78,13 +78,31 @@ restate deployment register --force --yes http://localhost:9088/
 
 ### 1. Normal Durable Tool Call (Auto-Executed)
 
+For a **local simulation only**, build the project and configure a separate
+gateway config with this explicitly registered target:
+
+```json
+{
+  "targetServers": [
+    {"id": "sample", "command": "node", "args": ["dist/sample-mcp-server.js"]}
+  ],
+  "policy": {"rules": [{"toolPattern": "delete_.*", "requiresApproval": true}]},
+  "server": {"host": "127.0.0.1", "port": 3000}
+}
+```
+
+Use `GATEWAY_CONFIG_PATH` to select this separate config before starting the
+gateway. The sample server's outputs are explicitly simulations; it does not
+read, write, delete files or execute shell commands. The normal service has
+no implicit demo fallback if a target is unavailable.
+
 ```bash
 curl -X POST http://localhost:3000/mcp/v1/call \
   -H "Content-Type: application/json" \
   -d '{
     "sessionId": "agent-session-1",
     "toolName": "read_file",
-    "args": { "path": "/etc/config.json" }
+    "args": { "path": "demo-only.txt" }
   }'
 ```
 
@@ -93,7 +111,7 @@ curl -X POST http://localhost:3000/mcp/v1/call \
 {
   "toolName": "read_file",
   "status": "COMPLETED",
-  "result": { "content": "[Restate Gateway] Read file contents of /etc/config.json" },
+  "result": { "content": [{"type":"text","text":"[Sample Output] Read file 'demo-only.txt': File content loaded successfully."}] },
   "timestamp": "2026-10-02T11:45:00.000Z"
 }
 ```
@@ -106,11 +124,15 @@ curl -X POST http://localhost:3000/mcp/v1/call \
   -d '{
     "sessionId": "agent-session-1",
     "toolName": "delete_file",
-    "args": { "path": "/var/db/production.sqlite" }
+    "args": { "path": "demo-only.txt" }
   }'
 ```
 
-*The call suspends in Restate with zero CPU/RAM cost.*
+*The sample call suspends in Restate until a boolean approval decision.*
+A caller can set `requiresApproval: true` to add a gate, but
+`requiresApproval: false` never disables a matching policy that requires one.
+Non-boolean values are rejected. Only an explicit boolean `true` unlocks a
+pending call; a rejection makes no target call.
 
 ### 3. Approve the Call
 
@@ -131,6 +153,26 @@ curl http://localhost:3000/mcp/v1/audit/agent-session-1
 ```
 
 ---
+
+### Failure and deployment notes
+
+A missing, unregistered or unavailable target registration now produces a
+`FAILED` execution with an audit entry, instead of invented success. The
+registration is checked before approval and again when the tool is dispatched.
+An MCP tool result with `isError: true` is also `FAILED`. Registration and a
+successful protocol result do not prove external delivery or side effects:
+target connectivity can change, and crash-before-journal outcomes may be
+ambiguous. The gateway does not provide arbitrary exactly-once external actions.
+
+On deployment, drain or version existing in-flight invocations before switching
+to this changed durable handler, since its journal step sequence has changed.
+For real deployment, configure separate API/admin keys, keep Restate ingress
+private, and explicitly review every tool's policy; development auth defaults
+and unmatched-tool policy behavior are unchanged.
+
+Run the build and local regression suite with `npm ci`, `npm run build` and
+`npm test`. The fail-closed HTTP tests use an in-memory ledger and mocked
+Restate ingress/context, not a real external action or a replay/crash test.
 
 ## 🛠️ API Reference
 

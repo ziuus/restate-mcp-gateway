@@ -5,10 +5,6 @@ import { loadGatewayConfig } from "./config/config.js";
 import { authenticateGatewayRequest, authenticateAdminRequest } from "./middleware/auth.js";
 import { TargetMCPProcessManager } from "./mcp/process-manager.js";
 
-const app = express();
-app.use(express.json());
-
-let restateClient: ReturnType<typeof connect>;
 let processManagerRef: TargetMCPProcessManager | null = null;
 
 export function setProcessManagerForGateway(manager: TargetMCPProcessManager) {
@@ -16,8 +12,10 @@ export function setProcessManagerForGateway(manager: TargetMCPProcessManager) {
 }
 
 export function createGatewayApp() {
+  const app = express();
+  app.use(express.json());
   const config = loadGatewayConfig();
-  restateClient = connect({ url: config.restate.ingressUrl });
+  const restateClient = connect({ url: config.restate.ingressUrl });
 
   // 1. Health check
   app.get("/health", (_req: Request, res: Response) => {
@@ -42,6 +40,10 @@ export function createGatewayApp() {
 
       if (!toolName) {
         return res.status(400).json({ error: "Missing 'toolName' parameter" });
+      }
+
+      if (requiresApproval !== undefined && typeof requiresApproval !== "boolean") {
+        return res.status(400).json({ error: "'requiresApproval' must be a boolean" });
       }
 
       console.log(`[Gateway] Dispatching tool '${toolName}' (Session: ${sessionId})`);
@@ -69,6 +71,10 @@ export function createGatewayApp() {
 
       if (!awakeableId) {
         return res.status(400).json({ error: "Missing 'awakeableId' parameter" });
+      }
+
+      if (typeof approve !== "boolean") {
+        return res.status(400).json({ error: "'approve' must be a boolean" });
       }
 
       console.log(`[Gateway] Resolving awakeable: ID=${awakeableId}, Approved=${approve}`);

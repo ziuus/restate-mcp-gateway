@@ -129,7 +129,8 @@ export class TargetMCPProcessManager {
   }
 
   public findTool(toolName: string): DiscoveredTool | undefined {
-    return this.toolRegistry.get(toolName);
+    const discovered = this.toolRegistry.get(toolName);
+    return discovered && this.clients.has(discovered.serverId) ? discovered : undefined;
   }
 
   public async executeToolOnTarget(toolName: string, args: Record<string, unknown>): Promise<unknown> {

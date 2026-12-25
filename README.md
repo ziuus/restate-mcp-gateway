@@ -164,8 +164,12 @@ successful protocol result do not prove external delivery or side effects:
 target connectivity can change, and crash-before-journal outcomes may be
 ambiguous. The gateway does not provide arbitrary exactly-once external actions.
 
-On deployment, drain or version existing in-flight invocations before switching
-to this changed durable handler, since its journal step sequence has changed.
+An invocation journals its policy decision and uses Restate's deterministic
+clock for pending and audit timestamps. This preserves its approval gate
+and replay path across an orderly restart even when the operator reloads
+configuration. A changed policy applies to new invocations; do not depend on
+it to revoke already-running ones. To deploy a changed durable handler or
+policy, drain or version existing in-flight invocations first.
 For real deployment, configure separate API/admin keys, keep Restate ingress
 private, and explicitly review every tool's policy; development auth defaults
 and unmatched-tool policy behavior are unchanged.
@@ -173,6 +177,32 @@ and unmatched-tool policy behavior are unchanged.
 Run the build and local regression suite with `npm ci`, `npm run build` and
 `npm test`. The fail-closed HTTP tests use an in-memory ledger and mocked
 Restate ingress/context, not a real external action or a replay/crash test.
+
+For an opt-in **actual-engine** smoke test, use a locally installed,
+checksum-verified standalone Restate server binary. Linux x86_64 Restate
+[v1.8.2](https://github.com/restatedev/restate/releases/tag/v1.8.2)
+was tested (archive SHA-256
+`17faa54fd4f5af2dd7148af20aed12e6f45d4bd5ce5594c59c0aa58feb640b3a`).
+After building, run:
+
+```sh
+python3 scripts/restate-engine-smoke.py --restate-server /path/to/restate-server
+```
+
+The harness uses temporary state, ephemeral loopback ports, no inherited
+credentials/proxy config, disabled engine telemetry, and an actual stdio MCP
+server that appends only harmless marker strings to a disposable ledger. It
+starts the compiled gateway entrypoint, verifies unknown/error tools, rejection
+and approval, stops and restarts the gateway and engine with a pending
+invocation (and a deliberately weaker **fixture-only** policy), verifies
+one observed append after approval, then restarts again to confirm audit and
+ledger preservation. The test constrains the legacy SDK's listening socket
+to loopback with a preload, not a production server configuration change.
+All fixture state/processes are removed or stopped; failure diagnostics are
+only bounded dummy logs. No real external action, service or credential is
+used. This tests orderly restart recovery, **not** arbitrary crash timing,
+production failover, network isolation/auth deployment, or exactly-once external
+side effects.
 
 ## 🛠️ API Reference
 

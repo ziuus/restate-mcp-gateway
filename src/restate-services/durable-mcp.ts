@@ -32,9 +32,12 @@ export function setProcessManager(manager: TargetMCPProcessManager) {
 
 // The handler exported here is also the exact function registered with Restate.
 export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolExecutionRequest): Promise<ToolExecutionResult> {
-  const config = loadGatewayConfig();
-  const policyEngine = new PolicyEngine(config);
-  const policy = policyEngine.evaluate(req.toolName, req.args);
+  // Persist the policy decision for this invocation. A restart must not
+  // change its path if the process has reloaded configuration in the meantime.
+  const policy = await ctx.run("evaluate-policy", () => {
+    const policyEngine = new PolicyEngine(loadGatewayConfig());
+    return policyEngine.evaluate(req.toolName, req.args);
+  });
 
   const audit = (await ctx.get<ToolAuditLog>("audit_log")) || {
     sessionId: req.sessionId,
@@ -44,13 +47,13 @@ export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolEx
   // Requests may add a gate, but may never downgrade configured policy.
   const isRisky = policy.requiresApproval || req.requiresApproval === true;
 
-  const fail = (error: string, result?: unknown): ToolExecutionResult => {
+  const fail = async (error: string, result?: unknown): Promise<ToolExecutionResult> => {
     const entry: ToolExecutionResult = {
       toolName: req.toolName,
       status: "FAILED",
       error,
       ...(result === undefined ? {} : { result }),
-      timestamp: new Date().toISOString(),
+      timestamp: await ctx.date.toJSON(),
     };
     audit.executions.push(entry);
     ctx.set("audit_log", audit);
@@ -81,7 +84,7 @@ export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolEx
       toolName: req.toolName,
       args: req.args,
       sessionId: req.sessionId,
-      timestamp: new Date().toISOString(),
+      timestamp: await ctx.date.toJSON(),
       policyRule: policy.matchingRule?.toolPattern,
     });
 
@@ -97,7 +100,7 @@ export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolEx
         toolName: req.toolName,
         status: "REJECTED",
         error: "Execution rejected by security policy",
-        timestamp: new Date().toISOString(),
+        timestamp: await ctx.date.toJSON(),
         approvalId: awakeableId,
       };
       audit.executions.push(rejectedEntry);
@@ -128,7 +131,7 @@ export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolEx
       toolName: req.toolName,
       status: "COMPLETED",
       result: outcome.result,
-      timestamp: new Date().toISOString(),
+      timestamp: await ctx.date.toJSON(),
     };
 
     audit.executions.push(successEntry);
@@ -141,7 +144,7 @@ export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolEx
       toolName: req.toolName,
       status: "FAILED",
       error: errorMsg,
-      timestamp: new Date().toISOString(),
+      timestamp: await ctx.date.toJSON(),
     };
 
     audit.executions.push(errorEntry);

@@ -37,6 +37,7 @@ describe("Fail-closed gateway HTTP contract (local fixtures)", () => {
     states.set(key, state);
     return {
       key,
+      date: { toJSON: async () => "2026-01-01T00:00:00.000Z" },
       get: async (name: string) => state.get(name),
       set: (name: string, value: unknown) => state.set(name,value),
       clear: (name: string) => state.delete(name),

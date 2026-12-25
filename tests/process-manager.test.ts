@@ -116,6 +116,17 @@ describe("TargetMCPProcessManager Tool Annotations", () => {
     }finally{vi.unstubAllEnvs();}
   });
 
+  it("configured receipt tool without advertisement or with colliding legacy target is not dispatchable",async()=>{
+    await processManager.registerTargetServer({id:"receipt-owner",command:"node",args:[],
+      autoRestart:false,receiptTools:["write_file"]});
+    expect(processManager.findTool("write_file")?.receiptContract).toBe("unverified");
+    await expect(processManager.executeToolOnTarget("write_file",{})).rejects.toThrow("Receipt contract");
+    await processManager.registerTargetServer({id:"legacy-collision",command:"node",args:[],autoRestart:false});
+    expect(processManager.findTool("write_file")?.receiptContract).toBe("unverified");
+    await expect(processManager.executeToolOnTarget("write_file",{})).rejects.toThrow("Receipt contract");
+    expect(processManager.findTool("read_file")?.receiptContract).toBeUndefined();
+  });
+
   it("should have correct annotations for execute_command", async () => {
     await processManager.registerTargetServer({
       id: "test-server",

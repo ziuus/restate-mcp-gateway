@@ -4,6 +4,7 @@ import { durableMCPTool } from "./restate-services/durable-mcp.js";
 import { loadGatewayConfig } from "./config/config.js";
 import { authenticateGatewayRequest, authenticateAdminRequest } from "./middleware/auth.js";
 import { TargetMCPProcessManager } from "./mcp/process-manager.js";
+import { REQUEST_ID_PATTERN } from "./mcp/receipt-contract.js";
 
 let processManagerRef: TargetMCPProcessManager | null = null;
 
@@ -36,7 +37,7 @@ export function createGatewayApp() {
   // 3. MCP Tool Call Proxy Endpoint
   app.post("/mcp/v1/call", authenticateGatewayRequest, async (req: Request, res: Response) => {
     try {
-      const { sessionId = "default-session", toolName, args, requiresApproval } = req.body;
+      const { sessionId = "default-session", toolName, args, requiresApproval, requestId } = req.body;
 
       if (!toolName) {
         return res.status(400).json({ error: "Missing 'toolName' parameter" });
@@ -44,6 +45,10 @@ export function createGatewayApp() {
 
       if (requiresApproval !== undefined && typeof requiresApproval !== "boolean") {
         return res.status(400).json({ error: "'requiresApproval' must be a boolean" });
+      }
+
+      if (requestId !== undefined && (typeof requestId !== "string" || !REQUEST_ID_PATTERN.test(requestId))) {
+        return res.status(400).json({ error: "'requestId' must be 16–80 identifier characters" });
       }
 
       console.log(`[Gateway] Dispatching tool '${toolName}' (Session: ${sessionId})`);
@@ -54,6 +59,7 @@ export function createGatewayApp() {
         toolName,
         args: args || {},
         requiresApproval,
+        ...(requestId === undefined ? {} : { requestId }),
       });
 
       return res.json(result);

@@ -4,6 +4,7 @@ import { GatewayConfigSchema } from "../src/config/config.js";
 
 describe("PolicyEngine Rules Evaluation", () => {
   const config = GatewayConfigSchema.parse({
+    server: { authMode: "local-dev" },
     policy: {
       rules: [
         { toolPattern: "delete_.*", requiresApproval: true, maxRetries: 1, timeoutMs: 10000 },

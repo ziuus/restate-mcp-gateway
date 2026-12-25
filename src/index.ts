@@ -1,4 +1,5 @@
-import { endpoint } from "@restatedev/restate-sdk";
+import { createEndpointHandler } from "@restatedev/restate-sdk";
+import { createServer } from "node:http2";
 import { services, setProcessManager } from "./restate-services/durable-mcp.js";
 import { startGateway, setProcessManagerForGateway } from "./gateway.js";
 import { loadGatewayConfig } from "./config/config.js";
@@ -21,13 +22,15 @@ async function main() {
   setProcessManagerForGateway(processManager);
 
   // 2. Bind Restate services
-  const ep = endpoint();
-  for (const svc of services) {
-    ep.bind(svc);
-  }
-
-  await ep.listen(config.restate.servicePort);
-  console.log(`[Restate Services] Bound DurableMCPTool on port ${config.restate.servicePort}`);
+  const endpointServer = createServer(createEndpointHandler({ services }));
+  await new Promise<void>((resolve, reject) => {
+    endpointServer.once("error", reject);
+    endpointServer.listen(config.restate.servicePort, config.restate.serviceHost, () => {
+      endpointServer.off("error", reject);
+      resolve();
+    });
+  });
+  console.log(`[Restate Services] Bound DurableMCPTool on ${config.restate.serviceHost}:${config.restate.servicePort}`);
 
   // 3. Start Gateway Express Server
   startGateway();

@@ -50,9 +50,11 @@ describe("Fail-closed gateway HTTP contract (local fixtures)", () => {
     } as unknown as ObjectContext;
   }
 
-  function request(path: string, data?: unknown) {
-    return fetch(origin+path, data === undefined ? {} : {
-      method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify(data)
+  function request(path: string, data?: unknown, headers?: Record<string,string>) {
+    const auth = headers ?? (path.endsWith("/approve") ?
+      {"x-admin-key":"fixture-admin-only"} : {"x-api-key":"fixture-client-only"});
+    return fetch(origin+path, data === undefined ? {headers:auth} : {
+      method: "POST", headers: {"content-type":"application/json",...auth}, body: JSON.stringify(data)
     });
   }
   function call(sessionId: string, toolName: string, requiresApproval?: boolean) {
@@ -74,12 +76,13 @@ describe("Fail-closed gateway HTTP contract (local fixtures)", () => {
   beforeAll(async () => {
     dir=mkdtempSync(join(tmpdir(),"gateway-local-fixture-"));
     const cfg=join(dir,"gateway.json");
-    writeFileSync(cfg,JSON.stringify({server:{host:"127.0.0.1",port:0},policy:{rules:[
+    writeFileSync(cfg,JSON.stringify({server:{authMode:"api-key",host:"127.0.0.1",port:0,
+      apiKey:"fixture-client-only",adminApiKey:"fixture-admin-only"},policy:{rules:[
       {toolPattern:"write_ledger",requiresApproval:true}
     ]},targetServers:[]}));
     vi.stubEnv("GATEWAY_CONFIG_PATH",cfg);
-    vi.stubEnv("GATEWAY_API_KEY","");
-    vi.stubEnv("ADMIN_API_KEY","");
+    vi.stubEnv("GATEWAY_API_KEY",undefined);
+    vi.stubEnv("ADMIN_API_KEY",undefined);
     resetConfigCache();
     connectMock.mockReturnValue({
       objectClient: (service: unknown, key: string) => {
@@ -132,6 +135,11 @@ describe("Fail-closed gateway HTTP contract (local fixtures)", () => {
     const awake=await awaitPending();
     expect(calls).not.toHaveBeenCalled();
     expect(ledger).toEqual([]);
+    const body={awakeableId:awake.id,approve:true};
+    expect((await request("/mcp/v1/approve",body,{"authorization":"Bearer fixture-client-only"})).status).toBe(403);
+    expect((await request("/mcp/v1/approve",body,{})).status).toBe(401);
+    expect(ledger).toEqual([]);
+    expect(calls).not.toHaveBeenCalled();
     expect((await request("/mcp/v1/approve",{awakeableId:awake.id,approve:false})).status).toBe(200);
     expect(await (await result).json()).toMatchObject({status:"REJECTED",approvalId:awake.id});
     expect(ledger).toEqual([]);
@@ -197,6 +205,13 @@ describe("Fail-closed gateway HTTP contract (local fixtures)", () => {
     expect(await (await result).json()).toMatchObject({status:"FAILED"});
     expect(calls).not.toHaveBeenCalled();
     expect(ledger).toEqual([]);
+  });
+
+  it("denies protected routes before dispatch when no role key is supplied",async()=>{
+    expect((await request("/mcp/v1/call",{toolName:"write_ledger"},{})).status).toBe(401);
+    expect((await request("/mcp/v1/tools",undefined,{})).status).toBe(401);
+    expect((await request("/mcp/v1/audit/unknown",undefined,{})).status).toBe(401);
+    expect(calls).not.toHaveBeenCalled();
   });
 
   it("MCP error result is FAILED, not COMPLETED; malformed request rejected", async () => {

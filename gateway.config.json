@@ -1,11 +1,13 @@
 {
   "server": {
     "port": 3000,
-    "host": "0.0.0.0"
+    "host": "127.0.0.1",
+    "authMode": "api-key"
   },
   "restate": {
     "servicePort": 9088,
-    "ingressUrl": "http://localhost:8080"
+    "ingressUrl": "http://localhost:8080",
+    "serviceHost": "127.0.0.1"
   },
   "policy": {
     "approvalTimeoutMs": 86400000,
@@ -41,14 +43,23 @@
       "id": "sqlite",
       "name": "SQLite Database",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-sqlite", "--db-path", "./data.db"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-sqlite",
+        "--db-path",
+        "./data.db"
+      ],
       "autoRestart": true
     },
     {
       "id": "filesystem",
       "name": "File System",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/zius/Projects/restate-mcp-gateway"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/home/zius/Projects/restate-mcp-gateway"
+      ],
       "autoRestart": true
     }
   ]

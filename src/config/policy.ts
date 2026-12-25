@@ -1,4 +1,4 @@
-import { GatewayConfig, PolicyRule } from "./config.js";
+import { compileToolPattern, type GatewayConfig, type PolicyRule } from "./config.js";
 
 export interface PolicyEvaluationResult {
   requiresApproval: boolean;
@@ -20,8 +20,9 @@ export class PolicyEngine {
 
     for (const rule of rules) {
       try {
-        const regex = new RegExp(`^${rule.toolPattern}$`, "i");
-        if (regex.test(toolName)) {
+        const regex = compileToolPattern(rule.toolPattern);
+        // JS $ also matches before a trailing newline; require the entire name.
+        if (regex.exec(toolName)?.[0] === toolName) {
           return {
             requiresApproval: rule.requiresApproval,
             matchingRule: rule,
@@ -31,22 +32,15 @@ export class PolicyEngine {
           };
         }
       } catch {
-        // Fallback for string includes if regex compilation fails
-        if (toolName.includes(rule.toolPattern)) {
-          return {
-            requiresApproval: rule.requiresApproval,
-            matchingRule: rule,
-            maxRetries: rule.maxRetries,
-            timeoutMs: rule.timeoutMs,
-            rateLimitScope: rule.rateLimitScope,
-          };
-        }
+        // Config validation rejects malformed patterns. If a caller bypasses
+        // that boundary, do not turn an invalid allow rule into an approval bypass.
+        return { requiresApproval: true, maxRetries: 3, timeoutMs: 30000 };
       }
     }
 
-    // Default policy: non-matching tools auto-execute without HITL
+    // Unknown/unmatched registered tools require human approval by default.
     return {
-      requiresApproval: false,
+      requiresApproval: true,
       maxRetries: 3,
       timeoutMs: 30000,
     };

@@ -78,7 +78,9 @@ describe("Fail-closed gateway HTTP contract (local fixtures)", () => {
     const cfg=join(dir,"gateway.json");
     writeFileSync(cfg,JSON.stringify({server:{authMode:"api-key",host:"127.0.0.1",port:0,
       apiKey:"fixture-client-only",adminApiKey:"fixture-admin-only"},policy:{rules:[
-      {toolPattern:"write_ledger",requiresApproval:true}
+      {toolPattern:"write_ledger",requiresApproval:true},
+      {toolPattern:"read_ledger",requiresApproval:false},
+      {toolPattern:"target_error",requiresApproval:false}
     ]},targetServers:[]}));
     vi.stubEnv("GATEWAY_CONFIG_PATH",cfg);
     vi.stubEnv("GATEWAY_API_KEY",undefined);
@@ -109,13 +111,13 @@ describe("Fail-closed gateway HTTP contract (local fixtures)", () => {
     states=new Map();
     ledger=[];
     pending=[];
-    available=new Set(["write_ledger","read_ledger","target_error"]);
+    available=new Set(["write_ledger","read_ledger","target_error","fixture_side_effect"]);
     manager=new TargetMCPProcessManager();
     vi.spyOn(manager,"findTool").mockImplementation(name=>available.has(name) ? {
       name,serverId:"fixture",inputSchema:{type:"object"}
     } : undefined);
     calls=vi.fn(async(name:string,args:Record<string,unknown>)=>{
-      if (name==="write_ledger") ledger.push(String(args.value));
+      if (name==="write_ledger" || name==="fixture_side_effect") ledger.push(String(args.value));
       if (name==="target_error") return {isError:true,content:[{type:"text",text:"local fixture error"}]};
       return {content:[{type:"text",text:"local fixture result"}]};
     });
@@ -157,6 +159,27 @@ describe("Fail-closed gateway HTTP contract (local fixtures)", () => {
     expect(await (await result).json()).toMatchObject({status:"COMPLETED"});
     expect(ledger).toEqual(["fixture"]);
     expect(calls).toHaveBeenCalledTimes(1);
+  });
+
+  it("unlisted registered tool cannot bypass approval via caller false", async () => {
+    const result=call("unlisted","fixture_side_effect",false);
+    const awake=await awaitPending();
+    expect(calls).not.toHaveBeenCalled();
+    expect(ledger).toEqual([]);
+    expect((await request("/mcp/v1/approve",{awakeableId:awake.id,approve:false})).status).toBe(200);
+    expect(await (await result).json()).toMatchObject({status:"REJECTED"});
+    expect(calls).not.toHaveBeenCalled();
+    expect(ledger).toEqual([]);
+  });
+
+  it("unlisted registered tool runs exactly one synthetic effect after approval", async () => {
+    const result=call("unlisted-approved","fixture_side_effect",false);
+    const awake=await awaitPending();
+    expect(calls).not.toHaveBeenCalled();
+    expect((await request("/mcp/v1/approve",{awakeableId:awake.id,approve:true})).status).toBe(200);
+    expect(await (await result).json()).toMatchObject({status:"COMPLETED"});
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect(ledger).toEqual(["fixture"]);
   });
 
   it("caller can add approval to a read-only policy outcome", async () => {

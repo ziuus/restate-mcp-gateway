@@ -257,3 +257,10 @@ deployment counts/ingress URL, so restrict it as appropriate.
 ## 📄 License
 
 Apache-2.0
+
+## Experimental receipt-v1 target prototype (opt-in)
+
+See [the draft target receipt contract and local crash/replay tests](docs-receipt-prototype.md).
+No generic MCP tool, external provider or name-derived idempotency hint is
+assumed to support it. The prototype does not provide arbitrary exactly-once
+external effects.

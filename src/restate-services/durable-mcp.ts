@@ -2,21 +2,26 @@ import * as restate from "@restatedev/restate-sdk";
 import { PolicyEngine } from "../config/policy.js";
 import { loadGatewayConfig } from "../config/config.js";
 import { TargetMCPProcessManager } from "../mcp/process-manager.js";
+import { makeReceiptRequest, readReceipt, REQUEST_ID_PATTERN, type ReceiptRequest, type TargetReceipt } from "../mcp/receipt-contract.js";
 
 export interface ToolExecutionRequest {
   sessionId: string;
   toolName: string;
   args: Record<string, unknown>;
   requiresApproval?: boolean;
+  requestId?: string;
 }
 
 export interface ToolExecutionResult {
   toolName: string;
-  status: "COMPLETED" | "REJECTED" | "FAILED" | "PENDING_APPROVAL" | "TIMED_OUT";
+  status: "COMPLETED" | "REJECTED" | "FAILED" | "PENDING_APPROVAL" | "TIMED_OUT" | "UNKNOWN";
   result?: unknown;
   error?: string;
   timestamp: string;
   approvalId?: string;
+  requestId?: string;
+  operationId?: string;
+  receipt?: TargetReceipt;
 }
 
 export interface ToolAuditLog {
@@ -66,15 +71,32 @@ export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolEx
 
   // Journal availability rather than suspending for approval on an unknown tool.
   // There is no simulated success when a configured target is unavailable.
-  const registered = await ctx.run("check-target-registration", async () =>
-    processManagerRef?.findTool(req.toolName) !== undefined
-  );
+  const registered = await ctx.run("check-target-registration", async () => {
+    const tool=processManagerRef?.findTool(req.toolName);
+    // Preserve the original boolean journal value for non-opted tools.
+    return tool?.receiptContract
+      ? {serverId:tool.serverId,receiptContract:tool.receiptContract}
+      : tool !== undefined;
+  });
   if (!registered) {
     return fail("Tool is not registered on an available target MCP server");
   }
 
+  let receiptRequest:ReceiptRequest|undefined;
+  if (typeof registered==="object") {
+    if (registered.receiptContract!=="v1") return fail("Configured target did not advertise receipt-v1");
+    if (typeof req.requestId!=="string" || !REQUEST_ID_PATTERN.test(req.requestId))
+      return fail("Receipt-enabled tool requires a stable requestId");
+    if (ctx.key!==req.sessionId) return fail("Receipt request session does not match durable key");
+    try {
+      receiptRequest=makeReceiptRequest(registered.serverId,ctx.key,req.requestId,req.toolName,req.args);
+    } catch { return fail("Invalid receipt request payload"); }
+  } else if (req.requestId!==undefined) {
+    return fail("Target tool is not configured and verified for receipt-v1");
+  }
+
   // Policy Gate: Suspend execution via Restate Awakeable if risky
-  if (isRisky) {
+  if (isRisky || receiptRequest) {
     console.log(`[DurableMCPTool] '${req.toolName}' triggered HITL policy. Suspending for approval...`);
 
     const { id: awakeableId, promise } = ctx.awakeable<boolean>();
@@ -86,6 +108,7 @@ export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolEx
       sessionId: req.sessionId,
       timestamp: await ctx.date.toJSON(),
       policyRule: policy.matchingRule?.toolPattern,
+      ...(receiptRequest ? {requestId:req.requestId,operationId:receiptRequest.operationId} : {}),
     });
 
     console.log(`[DurableMCPTool] Awaiting human sign-off. Awakeable ID: ${awakeableId}`);
@@ -102,6 +125,7 @@ export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolEx
         error: "Execution rejected by security policy",
         timestamp: await ctx.date.toJSON(),
         approvalId: awakeableId,
+        ...(receiptRequest ? {requestId:req.requestId,operationId:receiptRequest.operationId} : {}),
       };
       audit.executions.push(rejectedEntry);
       ctx.set("audit_log", audit);
@@ -109,13 +133,52 @@ export async function executeDurableTool(ctx: restate.ObjectContext, req: ToolEx
     }
   }
 
+  // Opt-in receipt path. Generic MCP calls retain the existing API and
+  // behavior; no claim is made about unsupported targets or annotations.
+  if (receiptRequest && typeof registered==="object") {
+    const expected=receiptRequest;
+    const entryData = await ctx.run(`run-receipt-${req.toolName}`, async ():Promise<Pick<ToolExecutionResult,"status"|"error"|"receipt"|"result">> => {
+      const manager=processManagerRef;
+      const current=manager?.findTool(req.toolName);
+      if (!manager || !current || current.serverId!==registered.serverId || current.receiptContract!=="v1") {
+        // A prior crashed attempt may have committed before this check.
+        return {status:"UNKNOWN",error:"Receipt target identity/availability changed; reconcile before retry"};
+      }
+      try {
+        const result=await manager.executeToolOnTarget(req.toolName,req.args,expected);
+        const receipt=readReceipt(result,expected);
+        if (!receipt || receipt.status==="UNKNOWN")
+          return {status:"UNKNOWN",error:"No matching committed receipt; reconcile before retry"};
+        if (receipt.status==="CONFLICT")
+          return {status:"FAILED",error:"Receipt requestId conflicts with earlier payload",receipt};
+        return {status:"COMPLETED",result,receipt};
+      } catch {
+        // Transport failure cannot tell us whether remote effects occurred.
+        // Do not auto-retry this ambiguous result; a replay of an unjournaled
+        // attempt may still resend the exact stable identity to the target.
+        return {status:"UNKNOWN",error:"Target response unavailable; reconcile before retry"};
+      }
+    });
+    const entry:ToolExecutionResult={
+      toolName:req.toolName,...entryData,requestId:req.requestId,operationId:expected.operationId,
+      timestamp:await ctx.date.toJSON()
+    };
+    audit.executions.push(entry);
+    ctx.set("audit_log",audit);
+    return entry;
+  }
+
   // Execute tool durably via ctx.run
   try {
     const outcome = await ctx.run(`run-${req.toolName}`, async () => {
       // Recheck after approval: the target may have disappeared while waiting.
       const manager = processManagerRef;
-      if (!manager || !manager.findTool(req.toolName)) {
+      const current=manager?.findTool(req.toolName);
+      if (!manager || !current) {
         return { ok: false as const, error: "Tool is not registered on an available target MCP server" };
+      }
+      if (current.receiptContract) {
+        return { ok: false as const, error: "Target now requires receipt contract; reconcile earlier attempts before retry" };
       }
       const result = await manager.executeToolOnTarget(req.toolName, req.args);
       if (result && typeof result === "object" && "isError" in result && result.isError === true) {

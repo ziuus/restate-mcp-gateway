@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { TargetServerConfig } from "../config/config.js";
+import { RECEIPT_META_KEY, supportsReceipt, type ReceiptRequest } from "./receipt-contract.js";
 
 export interface DiscoveredTool {
   serverId: string;
@@ -12,6 +13,7 @@ export interface DiscoveredTool {
   destructiveHint?: boolean;
   idempotentHint?: boolean;
   openWorldHint?: boolean;
+  receiptContract?: "v1" | "unverified";
 }
 
 // Determine MCP tool annotations based on tool name
@@ -69,9 +71,19 @@ export class TargetMCPProcessManager {
   private clients: Map<string, Client> = new Map();
   private transports: Map<string, StdioClientTransport> = new Map();
   private toolRegistry: Map<string, DiscoveredTool> = new Map();
+  private receiptOwners = new Map<string, Set<string>>();
+  private discoveredOwners = new Map<string, Set<string>>();
 
   public async registerTargetServer(serverConfig: TargetServerConfig): Promise<void> {
     console.log(`[ProcessManager] Registering target MCP server: '${serverConfig.id}' (${serverConfig.command} ${serverConfig.args.join(" ")})`);
+
+    // Record configured receipt ownership even if connection/discovery fails.
+    // A different server with a colliding tool must not silently become legacy.
+    for (const tool of serverConfig.receiptTools ?? []) {
+      const owners=this.receiptOwners.get(tool) ?? new Set<string>();
+      owners.add(serverConfig.id);
+      this.receiptOwners.set(tool,owners);
+    }
 
     // Gateway control-plane credentials are not target-tool credentials.
     const reserved = new Set(["GATEWAY_API_KEY", "ADMIN_API_KEY", "GATEWAY_CONFIG_PATH"]);
@@ -112,13 +124,20 @@ export class TargetMCPProcessManager {
       const toolList = await client.listTools();
       for (const tool of toolList.tools) {
         // Add MCP tool annotations based on tool name
+        const owners=this.discoveredOwners.get(tool.name) ?? new Set<string>();
+        owners.add(serverConfig.id);
+        this.discoveredOwners.set(tool.name,owners);
         const annotations = getToolAnnotations(tool.name);
+        const receiptContract = serverConfig.receiptTools?.includes(tool.name)
+          ? (supportsReceipt(tool._meta) ? "v1" : "unverified")
+          : undefined;
         this.toolRegistry.set(tool.name, {
           serverId: serverConfig.id,
           name: tool.name,
           description: tool.description,
           inputSchema: (tool.inputSchema as Record<string, unknown>) || {},
           ...annotations,
+          ...(receiptContract ? { receiptContract } : {}),
         });
         console.log(`  [Discovered Tool] ${tool.name} (Server: ${serverConfig.id})`);
       }
@@ -128,20 +147,34 @@ export class TargetMCPProcessManager {
   }
 
   public getDiscoveredTools(): DiscoveredTool[] {
-    return Array.from(this.toolRegistry.values());
+    return Array.from(this.toolRegistry.keys()).flatMap(name => {
+      const tool=this.findTool(name);
+      return tool ? [tool] : [];
+    });
   }
 
   public findTool(toolName: string): DiscoveredTool | undefined {
     const discovered = this.toolRegistry.get(toolName);
-    return discovered && this.clients.has(discovered.serverId) ? discovered : undefined;
+    if (!discovered || !this.clients.has(discovered.serverId)) return undefined;
+    const owners=this.receiptOwners.get(toolName);
+    if (owners && (owners.size!==1 || (this.discoveredOwners.get(toolName)?.size ?? 0)!==1 ||
+        !owners.has(discovered.serverId) || discovered.receiptContract!=="v1")) {
+      return {...discovered,receiptContract:"unverified"};
+    }
+    return discovered;
   }
 
-  public async executeToolOnTarget(toolName: string, args: Record<string, unknown>): Promise<unknown> {
-    const discovered = this.toolRegistry.get(toolName);
+  public async executeToolOnTarget(toolName: string, args: Record<string, unknown>,
+                                   receipt?: ReceiptRequest): Promise<unknown> {
+    const discovered = this.findTool(toolName);
     if (!discovered) {
       throw new Error(`Tool '${toolName}' is not registered on any target MCP server`);
     }
 
+    if (discovered.receiptContract==="unverified" ||
+        (discovered.receiptContract==="v1")!==!!receipt) {
+      throw new Error("Receipt contract unavailable or matching request metadata missing");
+    }
     const client = this.clients.get(discovered.serverId);
     if (!client) {
       throw new Error(`Client for target server '${discovered.serverId}' is not available`);
@@ -150,6 +183,7 @@ export class TargetMCPProcessManager {
     const result = await client.callTool({
       name: toolName,
       arguments: args,
+      ...(receipt ? { _meta: { [RECEIPT_META_KEY]: receipt } } : {}),
     });
 
     return result;
@@ -167,5 +201,7 @@ export class TargetMCPProcessManager {
     this.clients.clear();
     this.transports.clear();
     this.toolRegistry.clear();
+    this.receiptOwners.clear();
+    this.discoveredOwners.clear();
   }
 }

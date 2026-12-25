@@ -9,6 +9,8 @@ export const TargetServerConfigSchema = z.object({
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).optional(),
   autoRestart: z.boolean().default(true),
+  // Explicit exact tool names, not inferred from annotations or name.
+  receiptTools: z.array(z.string().min(1)).optional(),
 });
 
 export const PolicyRuleSchema = z.object({
@@ -50,6 +52,12 @@ export const GatewayConfigSchema = z.object({
   const { server, restate } = config;
   const fail = (path: string[], message: string) =>
     ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
+  // Receipt identity is scoped by configured target ID. Do not permit two
+  // target processes to share an ID in a deployment that opts into receipts.
+  if (config.targetServers.some(t => t.receiptTools?.length) &&
+      new Set(config.targetServers.map(t=>t.id)).size!==config.targetServers.length) {
+    fail(["targetServers"], "Receipt-enabled deployment requires unique target IDs");
+  }
   if (server.authMode === "api-key") {
     if (!server.apiKey?.trim()) fail(["server","apiKey"], "Set a gateway API key");
     if (!server.adminApiKey?.trim()) fail(["server","adminApiKey"], "Set a separate admin API key");

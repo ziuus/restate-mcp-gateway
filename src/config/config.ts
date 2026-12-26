@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const TargetServerConfigSchema = z.object({
-  id: z.string(),
+  id: z.string().min(1).refine(id => !!id.trim() && id.trim() === id, "Target server ID must be nonblank with no surrounding whitespace"),
   name: z.string().optional(),
   command: z.string(),
   args: z.array(z.string()).default([]),
@@ -57,6 +57,11 @@ export const GatewayConfigSchema = z.object({
   const { server, restate } = config;
   const fail = (path: string[], message: string) =>
     ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
+  const targetIds = new Set<string>();
+  for (const [index, target] of config.targetServers.entries()) {
+    if (targetIds.has(target.id)) fail(["targetServers", String(index), "id"], "Target server IDs must be unique");
+    targetIds.add(target.id);
+  }
   if (server.authMode === "api-key") {
     if (!server.apiKey?.trim()) fail(["server","apiKey"], "Set a gateway API key");
     if (!server.adminApiKey?.trim()) fail(["server","adminApiKey"], "Set a separate admin API key");

@@ -69,75 +69,105 @@ export class TargetMCPProcessManager {
   private clients: Map<string, Client> = new Map();
   private transports: Map<string, StdioClientTransport> = new Map();
   private toolRegistry: Map<string, DiscoveredTool> = new Map();
+  private ambiguousTools = new Set<string>();
+  private registeringIds = new Set<string>();
 
   public async registerTargetServer(serverConfig: TargetServerConfig): Promise<void> {
-    console.log(`[ProcessManager] Registering target MCP server: '${serverConfig.id}' (${serverConfig.command} ${serverConfig.args.join(" ")})`);
-
-    // Gateway control-plane credentials are not target-tool credentials.
-    const reserved = new Set(["GATEWAY_API_KEY", "ADMIN_API_KEY", "GATEWAY_CONFIG_PATH"]);
-    const cleanEnv: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined && !reserved.has(k)) cleanEnv[k] = v;
+    const id = serverConfig.id;
+    if (!id.trim() || id.trim() !== id || this.clients.has(id) || this.registeringIds.has(id)) {
+      throw new Error("Target server ID is blank, malformed, or already registered");
     }
-    if (serverConfig.env) {
-      for (const [k, v] of Object.entries(serverConfig.env)) {
-        if (reserved.has(k)) throw new Error("Target environment contains a reserved gateway control variable");
-        if (v !== undefined) cleanEnv[k] = v;
-      }
-    }
+    this.registeringIds.add(id);
+    console.log(`[ProcessManager] Registering target MCP server: '${id}'`);
 
-    const transport = new StdioClientTransport({
-      command: serverConfig.command,
-      args: serverConfig.args,
-      env: cleanEnv,
-    });
-
-    const client = new Client(
-      {
-        name: `restate-gateway-${serverConfig.id}`,
-        version: "1.0.0",
-      },
-      {
-        capabilities: {},
-      }
-    );
-
-    await client.connect(transport);
-
-    this.clients.set(serverConfig.id, client);
-    this.transports.set(serverConfig.id, transport);
-
-    // Discover tools from target server
+    let client: Client | undefined;
     try {
-      const toolList = await client.listTools();
-      for (const tool of toolList.tools) {
-        // Add MCP tool annotations based on tool name
-        const annotations = getToolAnnotations(tool.name);
-        this.toolRegistry.set(tool.name, {
-          serverId: serverConfig.id,
-          name: tool.name,
-          description: tool.description,
-          inputSchema: (tool.inputSchema as Record<string, unknown>) || {},
-          ...annotations,
-        });
-        console.log(`  [Discovered Tool] ${tool.name} (Server: ${serverConfig.id})`);
+      // Gateway control-plane credentials are not target-tool credentials.
+      const reserved = new Set(["GATEWAY_API_KEY", "ADMIN_API_KEY", "GATEWAY_CONFIG_PATH"]);
+      const cleanEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v !== undefined && !reserved.has(k)) cleanEnv[k] = v;
+      }
+      if (serverConfig.env) {
+        for (const [k, v] of Object.entries(serverConfig.env)) {
+          if (reserved.has(k)) throw new Error("Target environment contains a reserved gateway control variable");
+          if (v !== undefined) cleanEnv[k] = v;
+        }
+      }
+
+      const transport = new StdioClientTransport({
+        command: serverConfig.command,
+        args: serverConfig.args,
+        env: cleanEnv,
+      });
+      client = new Client(
+        { name: `restate-gateway-${id}`, version: "1.0.0" },
+        { capabilities: {} }
+      );
+      await client.connect(transport);
+
+      // Commit discovery only after the target responds successfully. Tool
+      // names are globally routed; a duplicate must never silently replace
+      // a different target's tool or become available via a third target.
+      const tools: DiscoveredTool[] = [];
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      // Complete discovery before making any name available. Otherwise a
+      // conflicting tool on a later MCP tools/list page could be missed.
+      for (let page = 0; ; page++) {
+        if (page >= 1000) throw new Error("Target tool discovery exceeded page limit");
+        const toolList = await client.listTools(cursor === undefined ? undefined : { cursor });
+        for (const tool of toolList.tools) {
+          tools.push({
+            serverId: id,
+            name: tool.name,
+            description: tool.description,
+            inputSchema: (tool.inputSchema as Record<string, unknown>) || {},
+            ...getToolAnnotations(tool.name),
+          });
+        }
+        cursor = toolList.nextCursor;
+        if (cursor === undefined) break;
+        if (seenCursors.has(cursor)) throw new Error("Target tool discovery repeated a cursor");
+        seenCursors.add(cursor);
+      }
+      this.clients.set(id, client);
+      this.transports.set(id, transport);
+      for (const tool of tools) {
+        if (this.ambiguousTools.has(tool.name) || this.toolRegistry.has(tool.name)) {
+          this.toolRegistry.delete(tool.name);
+          this.ambiguousTools.add(tool.name);
+          console.warn(`[ProcessManager] Duplicate tool name '${tool.name}' is unavailable until the configuration is corrected and restarted.`);
+          continue;
+        }
+        this.toolRegistry.set(tool.name, tool);
+        console.log(`  [Discovered Tool] ${tool.name} (Server: ${id})`);
       }
     } catch (err) {
-      console.warn(`[ProcessManager] Failed to list tools from server '${serverConfig.id}':`, err);
+      if (client) {
+        try { await client.close(); } catch { /* preserve the registration failure */ }
+      }
+      throw err;
+    } finally {
+      this.registeringIds.delete(id);
     }
   }
 
   public getDiscoveredTools(): DiscoveredTool[] {
-    return Array.from(this.toolRegistry.values());
+    return Array.from(this.toolRegistry.values()).filter(tool => this.findTool(tool.name) !== undefined);
   }
 
   public findTool(toolName: string): DiscoveredTool | undefined {
+    if (this.ambiguousTools.has(toolName)) return undefined;
     const discovered = this.toolRegistry.get(toolName);
     return discovered && this.clients.has(discovered.serverId) ? discovered : undefined;
   }
 
   public async executeToolOnTarget(toolName: string, args: Record<string, unknown>): Promise<unknown> {
-    const discovered = this.toolRegistry.get(toolName);
+    if (this.ambiguousTools.has(toolName)) {
+      throw new Error("Tool '" + toolName + "' has an ambiguous target registration");
+    }
+    const discovered = this.findTool(toolName);
     if (!discovered) {
       throw new Error(`Tool '${toolName}' is not registered on any target MCP server`);
     }
@@ -167,5 +197,7 @@ export class TargetMCPProcessManager {
     this.clients.clear();
     this.transports.clear();
     this.toolRegistry.clear();
+    this.ambiguousTools.clear();
+    this.registeringIds.clear();
   }
 }
